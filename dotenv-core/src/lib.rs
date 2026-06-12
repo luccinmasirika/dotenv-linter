@@ -105,7 +105,17 @@ impl LineEntry {
             } else {
                 let (key, rest) = raw_key
                     .strip_prefix('{')
-                    .and_then(|raw_key| raw_key.find('}').map(|i| raw_key.split_at(i)))
+                    .and_then(|inner| {
+                        inner.find('}').map(|close| {
+                            // Inside `${...}` the key is the leading identifier; stop at the
+                            // first non-key char so default/alternate values (`${KEY:-x}`)
+                            // don't leak into the key.
+                            let key_end = inner[..close]
+                                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .unwrap_or(close);
+                            inner.split_at(key_end)
+                        })
+                    })
                     .or_else(|| {
                         raw_key
                             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -431,6 +441,19 @@ mod tests {
         fn run_with_break() {
             let input = line_entry(1, 1, "FOO=${BAR $BAZ");
             assert!(input.get_substitution_keys().is_empty());
+        }
+
+        #[test]
+        fn run_with_default_value() {
+            let input = line_entry(1, 1, "FOO=${BAR:-default}");
+            assert_eq!(input.get_substitution_keys(), vec!["BAR"]);
+
+            let input = line_entry(1, 1, "FOO=${BAR:+alt}");
+            assert_eq!(input.get_substitution_keys(), vec!["BAR"]);
+
+            // A nested reference inside the default value is still detected.
+            let input = line_entry(1, 1, "FOO=${BAR:-$BAZ}");
+            assert_eq!(input.get_substitution_keys(), vec!["BAR", "BAZ"]);
         }
     }
 }

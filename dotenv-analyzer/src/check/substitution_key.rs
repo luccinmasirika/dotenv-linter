@@ -3,6 +3,36 @@ use dotenv_core::{LineEntry, is_escaped};
 use super::Check;
 use crate::{LintKind, Warning};
 
+/// Bash-style default/alternate value operators allowed inside `${...}`.
+const OPERATORS: [&str; 4] = [":-", ":+", ":=", ":?"];
+
+/// Validates the content between the braces of a `${...}` substitution.
+///
+/// Accepts a plain key (`KEY`) optionally followed by a single bash
+/// default/alternate operator and its value (e.g. `KEY:-default`). Rejects
+/// content with no key, an unknown operator, or more than one operator.
+fn is_valid_brace_content(content: &str) -> bool {
+    let key_end = content
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(content.len());
+    let key = &content[..key_end];
+    if key.is_empty() {
+        return false;
+    }
+
+    let rest = &content[key_end..];
+    if rest.is_empty() {
+        return true; // plain `${KEY}`
+    }
+
+    // `rest` must start with exactly one operator, and its value must not
+    // contain another operator (each operator appears at most once).
+    OPERATORS.iter().any(|op| {
+        rest.strip_prefix(op)
+            .is_some_and(|default| !OPERATORS.iter().any(|o| default.contains(o)))
+    })
+}
+
 pub(crate) struct SubstitutionKeyChecker<'a> {
     template: &'a str,
 }
@@ -44,9 +74,8 @@ impl Check for SubstitutionKeyChecker<'_> {
             let has_end_brace = end_brace_index.is_some();
             let is_incorrect_substitution = has_start_brace ^ has_end_brace
                 || end_brace_index
-                    .map(|i| &initial_key[1..i])
-                    .filter(|key| key.contains(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-                    .is_some();
+                    .map(|i| !is_valid_brace_content(&initial_key[1..i]))
+                    .unwrap_or(false);
 
             if is_incorrect_substitution && !is_escaped(prefix) {
                 return Some(Warning::new(
@@ -137,6 +166,44 @@ mod tests {
                 ("FOO=\\$BAR}", None),
                 ("FOO=\"\\${BAR\"", None),
                 ("FOO=\"\\$BAR}", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn default_and_alternate_value_syntax_test() {
+        check_test(
+            &mut SubstitutionKeyChecker::default(),
+            [
+                ("ABC=${BAR:-default}", None),
+                ("FOO=${BAR:+alt}", None),
+                ("BIZ=${BAR:=default}", None),
+                ("XYZ=${BAR:?error}", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn multiple_default_value_substitutions_test() {
+        check_test(
+            &mut SubstitutionKeyChecker::default(),
+            [("ABC=${NODE_ENV:-development}${CI:+only}", None)],
+        );
+    }
+
+    #[test]
+    fn incorrect_default_value_syntax_test() {
+        check_test(
+            &mut SubstitutionKeyChecker::default(),
+            [
+                (
+                    "ABC=${CI:+one:-two:?three}",
+                    Some("The ABC key is not assigned properly"),
+                ),
+                (
+                    "FOO=${SOME_VALUE--$$++???_END}",
+                    Some("The FOO key is not assigned properly"),
+                ),
             ],
         );
     }
